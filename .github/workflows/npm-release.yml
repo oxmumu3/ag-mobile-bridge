@@ -58,6 +58,50 @@ jobs:
           shasum -a 256 ag-mobile-bridge-*.tgz > SHA256SUMS
           cat SHA256SUMS
           echo "sha256=$(awk '{print $1}' SHA256SUMS)" >> "$GITHUB_OUTPUT"
+      - name: Scan release tarball against private denylist secret
+        env:
+          PUBLIC_DENYLIST_REGEX: ${{ secrets.PUBLIC_DENYLIST_REGEX }}
+        run: |-
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,re,tarfile
+          from pathlib import Path
+          raw_pattern=os.environ.get('PUBLIC_DENYLIST_REGEX','').strip()
+          assert raw_pattern,'Missing repository secret PUBLIC_DENYLIST_REGEX (fail closed)'
+          rx=re.compile(raw_pattern,re.IGNORECASE)
+          search_dirs=[Path(os.environ.get('RUNNER_TEMP',''))/'release-artifact',Path('dist'),Path('dist-release'),Path('dist-pack'),Path('release'),Path('.')]
+          tarballs=[]
+          seen_paths=set()
+          for d in search_dirs:
+            if d.is_dir():
+              for f in sorted(d.glob('*.tgz')):
+                rp=str(f.resolve())
+                if rp not in seen_paths:
+                  seen_paths.add(rp)
+                  tarballs.append(f)
+          assert tarballs,'No release tarball found to scan (fail closed)'
+          hits=[]
+          for artifact in tarballs:
+            with tarfile.open(artifact,'r:gz') as tar:
+              for member in tar.getmembers():
+                if not member.isfile():
+                  continue
+                if rx.search(member.name):
+                  hits.append(f'{artifact.name}:path:{member.name}')
+                  continue
+                if member.size>12*1024*1024:
+                  continue
+                data=tar.extractfile(member).read()
+                if b'\x00' in data[:4096]:
+                  continue
+                text=data.decode('utf-8','ignore')
+                for idx,line in enumerate(text.splitlines(),1):
+                  if rx.search(line):
+                    hits.append(f'{artifact.name}:{member.name}:{idx}')
+                    break
+          assert not hits,f'Blocked release: denylist matched {len(hits)} location(s): ' + ', '.join(hits[:10])
+          print(f'PUBLIC_DENYLIST_SCAN_PASSED (scanned {len(tarballs)} tarball(s), 0 matches)')
+          PY
       - id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
