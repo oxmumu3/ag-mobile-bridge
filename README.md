@@ -11,7 +11,7 @@
   </tr>
 </table>
 
-**AG Mobile Bridge** Mac 端本地统一守护桥 — 让你的 iPhone / iPad 原生 App 直连自己电脑上的 Antigravity 会话与工作区，**零第三方云端中转、零会话分叉**。
+**AG Mobile Bridge** Mac 端本地统一守护桥 — 让你的 iPhone / iPad 原生 App 直连自己电脑上的 Antigravity 会话与工作区，沿用本机工作区和会话记录。
 
 > **iOS / iPadOS App Store 下载**：
 > [AG Mobile Bridge on the App Store](https://apps.apple.com/app/ag-mobile-bridge/id6835076436)
@@ -20,7 +20,7 @@
 
 ## 快速开始 / Quick Start
 
-环境要求：**macOS** · **Node.js `>= 22`** · **Antigravity (`agy`)**
+环境要求：**macOS** · **Node.js `>= 22.16.0`** · **Antigravity (`agy`)**
 
 ### 最简单：两步免命令行上手 / 2-Step Zero-CLI Setup（推荐）
 
@@ -40,30 +40,29 @@ cd ~/.local/share/ag-mobile-bridge
 node ./bin/ag-mobile-bridge.mjs install-agent
 node ./bin/ag-mobile-bridge.mjs pair
 
-# 若已发布至 npmjs，也可直接使用 npx：
-# npx ag-mobile-bridge install-agent && npx ag-mobile-bridge pair
 ```
 
 ---
 
-## 核心特性 / Features
+## 0.6.1 使用说明
 
-- **桌面原会话直续（零分叉副本）**：手机端发出的指令直接落入 Mac 原生会话，锁屏、后台挂机或切 5G 均由 Mac 本地后台续跑不断连。
-- **「待确认」全交互卡片**：在手机端直接审阅并回复桌面提问（支持单选 / 多选 / 推荐标记 / 自定义补充）、放行关键工具授权，以及确认实施计划继续执行。
-- **双路自愈直连（Wi-Fi mDNS + 5G 加密隧道）**：在家自动走毫秒级局域网 `.local` / Bonjour 寻址；外出切换 5G 时通过 Cloudflare Quick Tunnel / Tailscale Funnel 与 E2EE 端到端加密信标自动自愈连接。
-- **ETag `304` 零重解码增量缓存**：列表与对话详情支持 `If-None-Match` 缓存，弱网与 5G 环境下极速响应、省电省流量。
-- **隐私零上传**：代码、对话历史与配对凭据均只保存在你自己的 Mac 与 iPhone 钥匙串中，不经过任何自建云端服务器。
+维护者为牛村木木山（`oxmumu3`）。
 
----
+- 默认逐次确认工具权限，保留已有明确配置。切换较严格的权限策略后，请等当前后台任务结束再继续。
+- 桥端只读桌面会话库。检测到桌面记录回退时，请先查看桥接状态目录下的 `mobile-backups`。桥端不会把备份写回原库，也不会强退桌面应用。
+- 手机切换网络时，正在执行的任务可以留在 Mac 上，重连后查看结果。Mac 需要保持联网和运行。
+- 每个请求内联附件合计最多 15 MiB。超出预算或客户端能力不匹配时，保留本机文件引用。上传的文件保留在 Mac 的状态目录中，供历史记录引用。
+- 局域网直连与远程隧道可用性取决于网络和配置。远程模式可能使用第三方隧道与信标服务。请妥善保管配对码、二维码和配置文件。
+- 可选环境变量 `AG_MOBILE_PROXY_MODE=direct` 仅影响子进程，`AG_MOBILE_EXCLUDE_NODES` 为逗号分隔的跳过节点名。微信提醒需要另行安装兼容的命令行程序，可用 `AG_MOBILE_WECHAT_BIN` 指定路径，缺省时不影响配对和会话。
 
 ## 常用命令 / CLI Commands
 
 ```bash
-ag-mobile-bridge install-agent     # 注册并启动 macOS LaunchAgent 常驻守护进程（默认端口 58470）
-ag-mobile-bridge pair              # 在终端展示配对二维码与 6 位 PIN
-ag-mobile-bridge doctor            # 自检守护桥在线状态、隧道连通性与 Antigravity 工作区读取情况
-ag-mobile-bridge serve             # 前台直接运行守护服务（便于调试）
-ag-mobile-bridge uninstall-agent   # 卸载并停止 macOS LaunchAgent
+node ./bin/ag-mobile-bridge.mjs install-agent     # 注册并启动 macOS LaunchAgent 常驻守护进程（默认端口 58470）
+node ./bin/ag-mobile-bridge.mjs pair              # 在终端展示配对二维码与 6 位 PIN
+node ./bin/ag-mobile-bridge.mjs doctor            # 自检守护桥在线状态、隧道连通性与 Antigravity 工作区读取情况
+node ./bin/ag-mobile-bridge.mjs serve             # 前台直接运行守护服务（便于调试）
+node ./bin/ag-mobile-bridge.mjs uninstall-agent   # 卸载并停止 macOS LaunchAgent
 ```
 
 ### 可选环境变量 / Optional Environment Variables
@@ -84,25 +83,10 @@ npm test
 
 ## 更新日志、问题反馈与支持
 
-- **更新日志与安装包**：查看 [GitHub Releases](https://github.com/oxmumu3/ag-mobile-bridge/releases)
+- **发布记录**：查看 [GitHub Releases](https://github.com/oxmumu3/ag-mobile-bridge/releases)
 - **问题排查与功能建议**：欢迎附环境版本与最小复现到 [GitHub Issues](https://github.com/oxmumu3/ag-mobile-bridge/issues) 留言
 - **收藏关注**：如果这个项目帮到了你，欢迎点右上角 **Star** 收藏，方便后续追踪更新
 
-## oxmumu3 · DSH 生态开源矩阵
-
-| 项目 | 定位 | 核心能力 |
-| :--- | :--- | :--- |
-| **DSH Dot（桌面 + 手机桥）** | [`oxmumu3/dsh-project-companion`](https://github.com/oxmumu3/dsh-project-companion) | 私人参谋与项目助手：今天首屏、原生会话推进、微信/iOS/Android 全端同步 |
-| **发现好插件** | [`oxmumu3/dsh-plugin-finder`](https://github.com/oxmumu3/dsh-plugin-finder) | 按任务目标拼装 14,000+ 社区插件，缺口自动带避坑经验进创造模式补齐 |
-| **Dot 记忆总线** | [`oxmumu3/dot-memory`](https://github.com/oxmumu3/dot-memory) | 跨 6 端本机 Agent（Claude/Codex/Antigravity/DSH 等）共享 4KB 活体记忆与实体 Wiki |
-| **乐乐家庭助手** | [`oxmumu3/dsh-family-assistant`](https://github.com/oxmumu3/dsh-family-assistant) | 让爸妈在微信里各自拥有专属助手，统一工作台看顾提醒与每日简报 |
-| **AI 分身工作台** | [`oxmumu3/ai-twin-starter`](https://github.com/oxmumu3/ai-twin-starter) | 把本机项目与经验提炼成可控数字分身，支持网页扫码体验与敏感越权拦截 |
-| **顺带私教** | [`oxmumu3/dsh-incidental-learn`](https://github.com/oxmumu3/dsh-incidental-learn) | 平时干活不打断，只在关键决策点顺手沉淀可复盘的经验手账 |
-| **iPhone 系统能力 MCP** | [`oxmumu3/dot-iphone-mcp`](https://github.com/oxmumu3/dot-iphone-mcp) | 零中心服务器让电脑 AI Agent 直连 iPhone 日历/提醒/健康/捷径与灵动岛审批 |
-| **DSH 插件避坑经验库** | [`oxmumu3/dsh-plugin-lessons`](https://github.com/oxmumu3/dsh-plugin-lessons) | 公开可核对的 DeepSeek Harness 插件踩坑记录与最佳实践速查库 |
-| **DSH 生态精选与客观雷达** | [`oxmumu3/dsh-ecosystem-feed`](https://github.com/oxmumu3/dsh-ecosystem-feed) | 每日自动刷新的 DeepSeek Harness 生态快照与社区精选公共信源 |
-
----
 ## 开源协议 / License
 
 [MIT](./LICENSE) © 2026 TECHBOOKS LTD

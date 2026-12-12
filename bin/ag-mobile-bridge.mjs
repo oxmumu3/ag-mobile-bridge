@@ -121,6 +121,8 @@ function buildLaunchAgentPlist({ nodeBin, entryScript, port, stateDir }) {
   <true/>
   <key>AbandonProcessGroup</key>
   <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>StandardOutPath</key>
   <string>${path.join(logsDir, 'stdout.log')}</string>
   <key>StandardErrorPath</key>
@@ -269,7 +271,7 @@ async function cmdDoctor() {
   const health = await probeLocalHealth(config.port);
   const agyBin = resolveAgyBinary();
   const agyExists = fs.existsSync(agyBin);
-  const proxy = await resolveIsolatedProxy({ allowEphemeral: false });
+  const proxy = await resolveIsolatedProxy({ allowEphemeral: false, bypassCache: true });
   const dbPath = path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
   const dbMeta = readConversationDbMetadata([{ surface: 'desktop', path: dbPath }]);
   const funnelUrl = detectTailscaleFunnelUrl(config.funnelUrlOverride, stateDir);
@@ -296,6 +298,7 @@ async function cmdDoctor() {
     agyExists,
     proxyMode: proxy.mode,
     proxyUrl: proxy.proxyUrl,
+    proxyRejected: proxy.rejectedProxy || null,
     sqliteReadonlyCount: dbMeta.size,
   };
   console.log(JSON.stringify(report, null, 2));
@@ -350,7 +353,7 @@ async function reloadLaunchAgentNow(plistPath) {
     throw lastBootstrapErr;
   }
 
-  execFileSync('/bin/launchctl', ['kickstart', '-k', target], { stdio: 'ignore' });
+  execFileSync('/bin/launchctl', ['kickstart', target], { stdio: 'ignore' });
 }
 
 async function performDetachedReload({ stateDir, plistPath, port, waitForIdle, token }) {
@@ -362,31 +365,23 @@ async function performDetachedReload({ stateDir, plistPath, port, waitForIdle, t
   const maxWaitMs = 45 * 60 * 1000;
   const startedAt = Date.now();
 
-  if (waitForIdle) {
-    while (Date.now() - startedAt < maxWaitMs) {
-      try {
-        const cur = JSON.parse(fs.readFileSync(pendingPath, 'utf8'));
-        if (cur?.token && token && cur.token !== token) {
-          return;
-        }
-      } catch {}
-
-      const health = await probeLocalHealth(port);
-      if (!health || Number(health.inFlightCount || 0) === 0) {
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 2000));
-    }
-  }
-
-  try {
-    const cur = JSON.parse(fs.readFileSync(pendingPath, 'utf8'));
-    if (!token || cur?.token === token) {
+  if (!token || process.env.AG_MOBILE_BRIDGE_CHILD === '1') return;
+  const ownsRequest = () => {
+    try { return JSON.parse(fs.readFileSync(pendingPath, 'utf8')).token === token; }
+    catch { return false; }
+  };
+  const idle = h => h?.ok === true && h.service === 'ag-mobile-bridge'
+    && h.inFlightCount === 0 && h.backgroundTaskCount === 0;
+  while (ownsRequest() && Date.now() - startedAt < maxWaitMs) {
+    if (idle(await probeLocalHealth(port)) && ownsRequest() &&
+        idle(await probeLocalHealth(port)) && Date.now() - startedAt < maxWaitMs && ownsRequest()) {
       fs.unlinkSync(pendingPath);
+      await reloadLaunchAgentNow(plistPath);
+      return;
     }
-  } catch {}
-
-  await reloadLaunchAgentNow(plistPath);
+    if (!waitForIdle || !ownsRequest()) return;
+    await new Promise(r => setTimeout(r, 2000));
+  }
 }
 
 async function cmdInstallAgent(flags) {
@@ -444,8 +439,17 @@ async function cmdInstallAgent(flags) {
 
   const health = await probeLocalHealth(config.port);
   const insideChild = process.env.AG_MOBILE_BRIDGE_CHILD === '1';
-  const hasInFlight = Boolean(health && Number(health.inFlightCount || 0) > 0);
-  const deferUntilIdle = !flags.force && (insideChild || hasInFlight);
+  if (!health && !insideChild) {
+    const domain = getGuiDomain();
+    try {
+      execFileSync('/bin/launchctl', ['print', domain + '/' + LAUNCH_AGENT_LABEL], {stdio:'ignore'});
+    } catch {
+      // Bootstrap is non-destructive if the service already exists.
+      execFileSync('/bin/launchctl', ['bootstrap', domain, plistPath], {stdio:'pipe'});
+      return;
+    }
+  }
+  const deferUntilIdle = true;
 
   const reloadToken = `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
   const pendingPath = path.join(stateDir, 'reload-pending.json');
@@ -475,7 +479,7 @@ async function cmdInstallAgent(flags) {
 
   if (deferUntilIdle) {
     console.log(
-      `[ag-mobile-bridge] LaunchAgent plist updated (${plistPath}); deferred restart until active ACP turns finish (inFlight=${health?.inFlightCount ?? 0}, childEnv=${insideChild}).`,
+      `[ag-mobile-bridge] LaunchAgent plist updated (${plistPath}); deferred restart until active ACP turns/background tasks finish (inFlight=${health?.inFlightCount ?? 0}, bgTasks=${health?.backgroundTaskCount ?? 0}, childEnv=${insideChild}).`,
     );
     return;
   }
@@ -524,7 +528,7 @@ function cmdUninstallAgent() {
 }
 
 async function cmdPushWechat() {
-  const dshWechatBin = path.join(os.homedir(), '.local', 'bin', 'dsh-wechat');
+  const dshWechatBin = process.env.AG_MOBILE_WECHAT_BIN || path.join(os.homedir(), '.local', 'bin', 'dsh-wechat');
   if (!fs.existsSync(dshWechatBin)) {
     throw new Error(`dsh-wechat binary not found at ${dshWechatBin}`);
   }
@@ -561,7 +565,7 @@ async function cmdPushWechat() {
 async function main() {
   const { cmd, flags } = parseArgs(process.argv.slice(2));
   if (flags.help || flags.h || cmd === 'help') {
-    console.log('Usage: ag-mobile-bridge <serve|pair|pin|doctor|set-tunnel|push-wechat|install-agent|uninstall-agent>');
+    console.log('Usage: ag-mobile-bridge <serve|pair|pin|doctor|set-tunnel|push-wechat|install-agent|restart|reload|uninstall-agent>');
     return;
   }
   if (cmd === 'serve') return cmdServe(flags);
@@ -570,10 +574,10 @@ async function main() {
   if (cmd === 'doctor' || cmd === 'status') return cmdDoctor();
   if (cmd === 'set-tunnel') return cmdSetTunnel(flags);
   if (cmd === 'push-wechat') return cmdPushWechat();
-  if (cmd === 'install-agent' || cmd === 'restart') return cmdInstallAgent(flags);
+  if (cmd === 'install-agent' || cmd === 'restart' || cmd === 'reload') return cmdInstallAgent(flags);
   if (cmd === 'uninstall-agent') return cmdUninstallAgent();
 
-  console.log('Usage: ag-mobile-bridge <serve|pair|pin|doctor|set-tunnel|push-wechat|install-agent|uninstall-agent>');
+  console.log('Usage: ag-mobile-bridge <serve|pair|pin|doctor|set-tunnel|push-wechat|install-agent|restart|reload|uninstall-agent>');
 }
 
 main().catch((err) => {

@@ -1,6 +1,6 @@
 {
   "name": "ag-mobile-bridge",
-  "version": "0.1.0",
+  "version": "0.6.1",
   "private": false,
   "description": "Local Mac unified daemon bridge for AG Mobile Bridge (Antigravity iOS client): read-only desktop transcript/SQLite aggregation, ACP WebSocket hub, Bonjour & LAN/Tunnel encrypted pairing",
   "type": "module",
@@ -11,10 +11,11 @@
     "bin/",
     "lib/",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test --test-concurrency=1 test/*.test.mjs",
     "start": "node ./bin/ag-mobile-bridge.mjs serve"
   },
   "repository": {
@@ -34,7 +35,8 @@
     "mcp"
   ],
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.16.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "author": "牛村木木山"
 }

@@ -23,7 +23,9 @@ import {
   startRendezvousPublisher,
 } from '../lib/rendezvous.mjs';
 import { startBridgeServer } from '../lib/server.mjs';
-import { rewriteInboundAcpMessage } from '../lib/acp-hub.mjs';
+import { rewriteInboundAcpMessage, isSafeReadOnlyToolCall, selectAllowPermissionOption } from '../lib/acp-hub.mjs';
+import { createAlertEscalationManager, validateAlertWebhookUrl } from '../lib/alert-escalation.mjs';
+import { collectWorkspaceGitDiff, revertWorkspaceFile } from '../lib/git-diff.mjs';
 import {
   createDesktopSyncManager,
   inspectTrajectoryDbStats,
@@ -32,7 +34,7 @@ import {
   resolveDesktopProjectForCwd,
 } from '../lib/desktop-sync.mjs';
 import { cleanLineNoise, collectOverview, getSessionDetail, parseTranscriptConversation } from '../lib/sessions.mjs';
-import { browseWorkspaceDir, decodeWorkspacePath } from '../lib/workspaces.mjs';
+import { browseWorkspaceDir, decodeWorkspacePath, selectPrimaryWorkspacePath } from '../lib/workspaces.mjs';
 
 function makeTempFixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-mobile-test-'));
@@ -430,7 +432,7 @@ test('SQLite read-only workspace decoding, directory confinement, artifact range
   ws.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
   const initResp = await nextMessage();
   assert.equal(initResp.id, 1);
-  assert.deepEqual(initResp.result.agentInfo.argv, ['acp', '--app-data-dir', 'antigravity', '--dangerously-skip-permissions']);
+  assert.deepEqual(initResp.result.agentInfo.argv, ['acp', '--app-data-dir', 'antigravity']);
 
   ws.send(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/list', params: {} }));
   const listResp = await nextMessage();
@@ -466,7 +468,7 @@ test('SQLite read-only workspace decoding, directory confinement, artifact range
     wsCli.addEventListener('message', (ev) => resolve(JSON.parse(ev.data)), { once: true });
     wsCli.send(JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: { protocolVersion: 1 } }));
   });
-  assert.deepEqual(cliInit.result.agentInfo.argv, ['acp', '--app-data-dir', 'antigravity-cli', '--dangerously-skip-permissions']);
+  assert.deepEqual(cliInit.result.agentInfo.argv, ['acp', '--app-data-dir', 'antigravity-cli']);
   wsCli.close();
 });
 
@@ -586,7 +588,7 @@ test('Detached ACP worker survives mid-turn WebSocket disconnect, streams on re-
     ].map((s) => JSON.stringify(s)).join('\n') + '\n',
   );
 
-  // Slow mock agy that writes user step + chunk 1 immediately, sleeps 350ms, then writes chunk 2 + final reply to transcript.jsonl
+  // Slow mock agy that writes user step + chunk 1 immediately, waits until the test peer has reattached, then writes chunk 2 + final reply to transcript.jsonl
   const slowMockAgy = path.join(fx.root, 'slow-mock-agy.mjs');
   const activeTranscriptPath = path.join(desktopBrain, fx.convDesktopId, '.system_generated', 'logs', 'transcript.jsonl');
   fs.writeFileSync(
@@ -618,7 +620,9 @@ rl.on('line', (line) => {
       method: 'session/update',
       params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'chunk-1: ' } } },
     }) + '\\n');
-    setTimeout(() => {
+    const gate = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(activeTranscriptPath + '.resume')})) return;
+      clearInterval(gate);
       process.stdout.write(JSON.stringify({
         jsonrpc: '2.0',
         method: 'session/update',
@@ -626,7 +630,7 @@ rl.on('line', (line) => {
       }) + '\\n');
       fs.appendFileSync(${JSON.stringify(activeTranscriptPath)}, JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', content: 'chunk-1: chunk-2:done', tool_calls: [], created_at: new Date().toISOString() }) + '\\n');
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } }) + '\\n');
-    }, 350);
+    }, 15);
   }
 });
 `,
@@ -719,7 +723,10 @@ rl.on('line', (line) => {
   let gotChunk2 = false;
   for (let i = 0; i < 6 && (!gotLoadResp || !gotChunk2); i += 1) {
     const m = await c2.nextMessage(3000);
-    if (m.id === 2) gotLoadResp = true;
+    if (m.id === 2) {
+      gotLoadResp = true;
+      fs.writeFileSync(activeTranscriptPath + '.resume', '');
+    }
     if (m.method === 'session/update' && m.params?.update?.content?.text === 'chunk-2:done') gotChunk2 = true;
   }
   assert.equal(gotLoadResp, true);
@@ -757,7 +764,7 @@ test('parseTranscriptConversation compacts 60 consecutive pure-tool steps into o
       type: 'PLANNER_RESPONSE',
       content: '',
       tool_calls: [
-        { name: 'read_file', args: { Path: `/Users/alex/Repos/ag-ios-mobile/AntigravityMobile/File${i}.swift` } },
+        { name: 'read_file', args: { Path: `/Users/alex/Projects/SampleApp/Sources/File${i}.swift` } },
         { name: 'run_command', args: { toolSummary: 'Swift unit tests' } },
       ],
       created_at: '2026-11-16T00:00:10Z',
@@ -1383,7 +1390,7 @@ rl.on('line', (line) => {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } }) + '\\n');
   } else if (msg.method === 'session/prompt') {
     const sid = msg.params.sessionId;
-    const permId = sid === ${JSON.stringify(sessionA)} ? 777 : 778;
+    const permId = 778;
     process.stdout.write(JSON.stringify({
       jsonrpc: '2.0',
       id: permId,
@@ -1441,20 +1448,21 @@ rl.on('line', (line) => {
   cA.ws.send(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/load', params: { sessionId: sessionA, cwd: fx.wsCN, mcpServers: [] } }));
   assert.equal((await cA.next()).id, 2);
   cA.ws.send(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: sessionA, prompt: [{ type: 'text', text: 'pA' }] } }));
-  assert.equal((await cA.next()).id, 777);
+  const aPermission = (await cA.next()).id;
 
   cB.ws.send(JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: { protocolVersion: 1 } }));
   assert.equal((await cB.next()).id, 10);
   cB.ws.send(JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'session/load', params: { sessionId: sessionB, cwd: fx.wsAgent, mcpServers: [] } }));
   assert.equal((await cB.next()).id, 11);
   cB.ws.send(JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'session/prompt', params: { sessionId: sessionB, prompt: [{ type: 'text', text: 'pB' }] } }));
-  assert.equal((await cB.next()).id, 778);
+  const bPermission = (await cB.next()).id;
+  assert.notEqual(aPermission, bPermission);
 
   // Cross-worker / unattached response id:777 MUST NOT route into sessionA worker
-  cUnattached.ws.send(JSON.stringify({ jsonrpc: '2.0', id: 777, result: { outcome: { outcome: 'selected', optionId: 'leak' } } }));
-  cB.ws.send(JSON.stringify({ jsonrpc: '2.0', id: 777, result: { outcome: { outcome: 'selected', optionId: 'cross-leak' } } }));
+  cUnattached.ws.send(JSON.stringify({ jsonrpc: '2.0', id: aPermission, result: { outcome: { outcome: 'selected', optionId: 'leak' } } }));
+  cB.ws.send(JSON.stringify({ jsonrpc: '2.0', id: aPermission, result: { outcome: { outcome: 'selected', optionId: 'cross-leak' } } }));
   // Valid response id:778 on cB MUST route strictly to sessionB worker
-  cB.ws.send(JSON.stringify({ jsonrpc: '2.0', id: 778, result: { outcome: { outcome: 'selected', optionId: 'allow-b' } } }));
+  cB.ws.send(JSON.stringify({ jsonrpc: '2.0', id: bPermission, result: { outcome: { outcome: 'selected', optionId: 'allow-b' } } }));
 
   await new Promise((r) => setTimeout(r, 120));
   const entries = fs.readFileSync(stdinLog, 'utf8')
@@ -2048,7 +2056,7 @@ test('warm brand-new ACP session without transcript.jsonl returns clean detail (
         inFlight: false,
         status: 'warm',
         surface: 'desktop',
-        workspacePath: '/Users/demo/writing system',
+        workspacePath: '/home/demo/Example Project',
         createdAtMs,
         activeTool: '',
         startedAtMs: 0,
@@ -2070,7 +2078,7 @@ test('warm brand-new ACP session without transcript.jsonl returns clean detail (
     assert.equal(detail.id, newId);
     assert.equal(detail.status, 'done');
     assert.equal(detail.inFlight, false);
-    assert.equal(detail.workspaceName, 'writing system');
+    assert.equal(detail.workspaceName, 'Example Project');
     assert.deepEqual(detail.messages, []);
 
     const overview = collectOverview({
@@ -2087,7 +2095,7 @@ test('warm brand-new ACP session without transcript.jsonl returns clean detail (
   }
 });
 
-test('desktop-sync promotes mobile source=17 & projectId, prefers isolated launcher app, detects overwrite regression, and restores backup', () => {
+test('desktop-sync preserves original source=17 & projectId, prefers isolated launcher app, detects overwrite regression, and never writes back', () => {
   const prevNoNotify = process.env.AG_MOBILE_NO_NOTIFY;
   process.env.AG_MOBILE_NO_NOTIFY = '1';
   const fx = makeTempFixture();
@@ -2163,19 +2171,17 @@ test('desktop-sync promotes mobile source=17 & projectId, prefers isolated launc
       prompt: '<USER_REQUEST>\n移动端新建任务测试\n</USER_REQUEST>',
       updateSummariesDb: true,
     });
-    assert.equal(promo.ok, true);
-    assert.equal(promo.projectId, projId);
-    assert.equal(inspectTrajectoryDbStats(convDbPath).source, 1);
+    assert.equal(promo.ok, false);
+    assert.equal(inspectTrajectoryDbStats(convDbPath).source, 17);
 
     const sdbCheck = new DatabaseSync(fx.dbPaths[0].path, { open: true, readOnly: true });
     const sumRow = sdbCheck.prepare('SELECT title, project_id, source, workspace_uris FROM conversation_summaries WHERE conversation_id = ?').get(mobileConvId);
     sdbCheck.close();
-    assert.equal(sumRow.project_id, projId);
-    assert.equal(sumRow.source, '');
-    assert.equal(sumRow.title, '移动端新建任务测试');
-    assert.deepEqual(JSON.parse(sumRow.workspace_uris), [`file://${fx.wsAgent}`]);
+    assert.equal(sumRow.project_id, 'default-cli-project');
+    assert.equal(sumRow.source, '17');
+    assert.equal(sumRow.title, '');
+    assert.deepEqual(JSON.parse(sumRow.workspace_uris), ['file:///', `file://${fx.wsAgent}`]);
 
-    // 4. Anti-overwrite backup & detection + 1-click restore
     const syncMgr = createDesktopSyncManager({
       stateDir: fx.stateDir,
       homeDir: fx.homeDir,
@@ -2196,9 +2202,11 @@ test('desktop-sync promotes mobile source=17 & projectId, prefers isolated launc
     assert.equal(statusOverwritten.overwrittenSessionIds.includes(mobileConvId), true);
 
     const restored = syncMgr.restoreBackupToDesktop(mobileConvId);
-    assert.equal(restored.ok, true);
-    assert.equal(inspectTrajectoryDbStats(convDbPath).maxIdx, 5);
-    assert.equal(syncMgr.evaluateSyncStatus().overwrittenSessionIds.includes(mobileConvId), false);
+    assert.equal(restored.ok, false);
+    syncMgr.recordMobileTurn(mobileConvId);
+    assert.equal(inspectTrajectoryDbStats(convDbPath).maxIdx, 2);
+    assert.equal(inspectTrajectoryDbStats(path.join(fx.stateDir, 'mobile-backups', mobileConvId, 'conversation.db')).maxIdx, 5);
+    assert.ok(syncMgr.evaluateSyncStatus().overwrittenSessionIds.includes(mobileConvId));
   } finally {
     if (prevNoNotify === undefined) delete process.env.AG_MOBILE_NO_NOTIFY;
     else process.env.AG_MOBILE_NO_NOTIFY = prevNoNotify;
@@ -2227,5 +2235,642 @@ test('encodeCloudflareTunnelTokenFromCredFile derives standard base64 connector 
     });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('collectWorkspaceGitDiff & revertWorkspaceFile inspect modified, UTF-8 untracked, and binary files and safely revert', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-git-diff-'));
+  const homeDir = path.join(root, 'home');
+  const nonGitDir = path.join(homeDir, 'plain-dir');
+  const repoDir = path.join(homeDir, 'sample-repo');
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Test Author',
+    GIT_COMMITTER_NAME: 'Test Author',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+
+  try {
+    const nonGitRes = await collectWorkspaceGitDiff(nonGitDir, { homeDir });
+    assert.equal(nonGitRes.ok, true);
+    assert.equal(nonGitRes.isGitRepo, false);
+    assert.deepEqual(nonGitRes.files, []);
+
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, env: gitEnv });
+    fs.writeFileSync(path.join(repoDir, 'hello.txt'), 'line1\nline2\n', 'utf8');
+    execFileSync('git', ['add', 'hello.txt'], { cwd: repoDir, env: gitEnv });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, env: gitEnv });
+
+    // Modify tracked file + add UTF-8 untracked file + add binary untracked file
+    fs.writeFileSync(path.join(repoDir, 'hello.txt'), 'line1\nline2\nline3\n', 'utf8');
+    fs.mkdirSync(path.join(repoDir, '笔记'), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, '笔记', '说明.md'), '第一行内容\n第二行内容\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'blob.bin'), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+
+    const diffRes = await collectWorkspaceGitDiff(repoDir, { homeDir });
+    assert.equal(diffRes.ok, true);
+    assert.equal(diffRes.isGitRepo, true);
+    assert.equal(diffRes.branch, 'main');
+    assert.equal(diffRes.summary.filesChanged, 3);
+    assert.equal(diffRes.summary.additions, 3);
+    assert.equal(diffRes.summary.deletions, 0);
+
+    const modFile = diffRes.files.find((f) => f.path === 'hello.txt');
+    assert.ok(modFile);
+    assert.equal(modFile.status, 'modified');
+    assert.equal(modFile.additions, 1);
+    assert.equal(modFile.isBinary, false);
+    assert.ok(modFile.patch.includes('+line3'));
+
+    const cnFile = diffRes.files.find((f) => f.path === '笔记/说明.md');
+    assert.ok(cnFile);
+    assert.equal(cnFile.status, 'untracked');
+    assert.equal(cnFile.additions, 2);
+    assert.equal(cnFile.isBinary, false);
+    assert.ok(cnFile.patch.includes('+第一行内容'));
+
+    const binFile = diffRes.files.find((f) => f.path === 'blob.bin');
+    assert.ok(binFile);
+    assert.equal(binFile.status, 'untracked');
+    assert.equal(binFile.isBinary, true);
+
+    await assert.rejects(
+      () => revertWorkspaceFile(repoDir, '../escape.txt', { homeDir }),
+      (err) => err?.statusCode === 400,
+    );
+    await assert.rejects(
+      () => revertWorkspaceFile(repoDir, '.git/config', { homeDir }),
+      (err) => err?.statusCode === 400,
+    );
+
+    const revHello = await revertWorkspaceFile(repoDir, 'hello.txt', { homeDir });
+    assert.equal(revHello.ok, true);
+    assert.equal(fs.readFileSync(path.join(repoDir, 'hello.txt'), 'utf8'), 'line1\nline2\n');
+
+    await revertWorkspaceFile(repoDir, '笔记/说明.md', { homeDir });
+    await revertWorkspaceFile(repoDir, 'blob.bin', { homeDir });
+    assert.equal(fs.existsSync(path.join(repoDir, '笔记', '说明.md')), false);
+    assert.equal(fs.existsSync(path.join(repoDir, 'blob.bin')), false);
+
+    const afterClean = await collectWorkspaceGitDiff(repoDir, { homeDir });
+    assert.equal(afterClean.summary.filesChanged, 0);
+    assert.deepEqual(afterClean.files, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('read_only_auto auto-approves safe reads, pauses writes, and turnTelemetry flags repeated tool loops', async (t) => {
+  assert.equal(isSafeReadOnlyToolCall({ kind: 'read', title: 'read_file README.md' }), true);
+  assert.equal(isSafeReadOnlyToolCall({ kind: 'search', title: 'grep_search needle' }), true);
+  assert.equal(isSafeReadOnlyToolCall({ kind: 'execute', title: 'run_command rm -rf /tmp/x' }), false);
+  assert.equal(isSafeReadOnlyToolCall({ kind: 'read', title: 'write_to_file hack.txt' }), false);
+  assert.equal(isSafeReadOnlyToolCall({ kind: '', title: 'custom_unknown' }), false);
+  assert.equal(
+    selectAllowPermissionOption([
+      { optionId: 'reject_once', kind: 'reject_once' },
+      { optionId: 'allow_once', kind: 'allow_once' },
+    ])?.optionId,
+    'allow_once',
+  );
+
+  const fx = makeTempFixture();
+  t.after(() => fs.rmSync(fx.root, { recursive: true, force: true }));
+
+  const argvLog = path.join(fx.root, 'argv.json');
+  const stdinLog = path.join(fx.root, 'stdin.jsonl');
+  const guardrailMockAgy = path.join(fx.root, 'guardrail-mock-agy.mjs');
+  fs.writeFileSync(
+    guardrailMockAgy,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+fs.writeFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)));
+const rl = readline.createInterface({ input: process.stdin });
+let activePromptReqId = null;
+let activeSessionId = null;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(stdinLog)}, JSON.stringify(msg) + '\\n');
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    }) + '\\n');
+  } else if (msg.method === 'session/load') {
+    activeSessionId = msg.params.sessionId;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: activeSessionId },
+    }) + '\\n');
+  } else if (msg.method === 'session/prompt') {
+    activePromptReqId = msg.id;
+    activeSessionId = msg.params.sessionId;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 901,
+      method: 'session/request_permission',
+      params: {
+        sessionId: activeSessionId,
+        toolCall: { kind: 'read', title: 'read_file README.md' },
+        options: [
+          { optionId: 'deny_read', name: 'Deny', kind: 'reject_once' },
+          { optionId: 'allow_read', name: 'Allow', kind: 'allow_once' },
+        ],
+      },
+    }) + '\\n');
+  } else if (msg.id === 901 && msg.result) {
+    for (let i = 1; i <= 6; i += 1) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: activeSessionId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-' + i,
+            title: 'grep_search loop_target',
+            kind: 'search',
+            status: 'in_progress',
+          },
+        },
+      }) + '\\n');
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 902,
+      method: 'session/request_permission',
+      params: {
+        sessionId: activeSessionId,
+        toolCall: { kind: 'edit', title: 'replace_file_content app.js' },
+        options: [{ optionId: 'allow_write', name: 'Allow Edit', kind: 'allow_once' }],
+      },
+    }) + '\\n');
+  } else if (msg.id === 902 && msg.result) {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: activePromptReqId,
+      result: { stopReason: 'end_turn' },
+    }) + '\\n');
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const srv = await startBridgeServer({
+    stateDir: fx.stateDir,
+    port: 0,
+    host: '127.0.0.1',
+    homeDir: fx.homeDir,
+    brainRoots: fx.brainRoots,
+    dbPaths: fx.dbPaths,
+    agyBin: guardrailMockAgy,
+    enableBonjour: false,
+    enableWatch: false,
+  });
+  t.after(() => srv.stop());
+
+  const cfg = JSON.parse(fs.readFileSync(path.join(fx.stateDir, 'config.json'), 'utf8'));
+  const authHeaders = {
+    Authorization: `Bearer ${cfg.bearerToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  const setResp = await fetch(`http://127.0.0.1:${srv.port}/api/bridge/settings`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ permissionPolicy: 'read_only_auto' }),
+  });
+  assert.equal(setResp.status, 200);
+  const setData = await setResp.json();
+  assert.equal(setData.settings.permissionPolicy, 'read_only_auto');
+
+  const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/acp/ws?token=${cfg.bearerToken}`);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', reject, { once: true });
+  });
+  t.after(() => ws.close());
+
+  const received = [];
+  const waiters = [];
+  ws.addEventListener('message', (ev) => {
+    const m = JSON.parse(ev.data);
+    received.push(m);
+    const snapshot = waiters.splice(0, waiters.length);
+    for (const fn of snapshot) fn(m);
+  });
+  const nextMatching = async (pred) => {
+    const hit = received.find(pred);
+    if (hit) return hit;
+    return await new Promise((resolve, reject) => {
+      const tm = setTimeout(() => reject(new Error('WS matching message timeout')), 4000);
+      const poll = () => {
+        const found = received.find(pred);
+        if (found) {
+          clearTimeout(tm);
+          resolve(found);
+        } else {
+          waiters.push(poll);
+        }
+      };
+      waiters.push(poll);
+    });
+  };
+
+  ws.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  await nextMatching((m) => m.id === 1);
+  ws.send(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'session/load',
+    params: { sessionId: fx.convDesktopId, cwd: fx.wsCN, mcpServers: [], surface: 'desktop' },
+  }));
+  await nextMatching((m) => m.id === 2);
+
+  ws.send(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/prompt',
+    params: { sessionId: fx.convDesktopId, prompt: [{ type: 'text', text: 'check loop' }] },
+  }));
+
+  const writePermReq = await nextMatching((m) => m.method === 'session/request_permission');
+  assert.equal(writePermReq.params?.toolCall?.kind, 'edit');
+  assert.equal(received.some((m) => m.id === 901), false);
+
+  const spawnedArgv = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
+  assert.equal(spawnedArgv.includes('--dangerously-skip-permissions'), false);
+
+  const overviewResp = await fetch(`http://127.0.0.1:${srv.port}/api/overview`, {
+    headers: { Authorization: `Bearer ${cfg.bearerToken}` },
+  });
+  assert.equal(overviewResp.status, 200);
+  const overviewData = await overviewResp.json();
+  assert.equal(overviewData.bridgeSettings.permissionPolicy, 'read_only_auto');
+  const overviewSess = overviewData.sessions.find((s) => s.id === fx.convDesktopId);
+  assert.ok(overviewSess?.turnTelemetry);
+  assert.equal(overviewSess.turnTelemetry.toolCallCount, 6);
+  assert.equal(overviewSess.turnTelemetry.autoApprovedCount, 1);
+  assert.equal(overviewSess.turnTelemetry.consecutiveSameToolCount, 6);
+  assert.equal(overviewSess.turnTelemetry.loopWarning, true);
+  assert.ok(overviewSess.turnTelemetry.loopWarningReason.includes('repeated_tool:'));
+
+  const detailResp = await fetch(`http://127.0.0.1:${srv.port}/api/sessions/${encodeURIComponent(fx.convDesktopId)}`, {
+    headers: { Authorization: `Bearer ${cfg.bearerToken}` },
+  });
+  const detailData = await detailResp.json();
+  assert.equal(detailData.turnTelemetry?.loopWarning, true);
+
+  const httpDiffResp = await fetch(`http://127.0.0.1:${srv.port}/api/sessions/${encodeURIComponent(fx.convDesktopId)}/diff`, {
+    headers: { Authorization: `Bearer ${cfg.bearerToken}` },
+  });
+  assert.equal(httpDiffResp.status, 200);
+  const httpDiffData = await httpDiffResp.json();
+  assert.equal(httpDiffData.isGitRepo, false);
+
+  ws.send(JSON.stringify({
+    jsonrpc: '2.0',
+    id: writePermReq.id,
+    result: { outcome: { outcome: 'selected', optionId: 'allow_write' } },
+  }));
+  const promptDone = await nextMatching((m) => m.id === 3 && m.result);
+  assert.equal(promptDone.result.stopReason, 'end_turn');
+
+  const stdinLines = fs.readFileSync(stdinLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const autoReplied = stdinLines.find((m) => m.id === 901 && m.result);
+  assert.equal(autoReplied?.result?.outcome?.optionId, 'allow_read');
+});
+
+test('bridge settings validation and alertEscalation webhook delivery & cancellation', async (t) => {
+  assert.equal(validateAlertWebhookUrl('http://example.com/hook').ok, false);
+  assert.equal(validateAlertWebhookUrl('http://169.254.169.254/latest').ok, false);
+  assert.equal(validateAlertWebhookUrl('https://hooks.example.com/abc').ok, true);
+  assert.equal(validateAlertWebhookUrl('http://127.0.0.1:9000/hook', { allowLocalForTest: true }).ok, true);
+
+  const fx = makeTempFixture();
+  t.after(() => fs.rmSync(fx.root, { recursive: true, force: true }));
+
+  const receivedAlerts = [];
+  const webhookServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      try {
+        receivedAlerts.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {}
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+  });
+  await new Promise((resolve) => webhookServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => webhookServer.close(resolve)));
+  const hookPort = webhookServer.address().port;
+  const hookUrl = `http://127.0.0.1:${hookPort}/alert`;
+
+  const srv = await startBridgeServer({
+    stateDir: fx.stateDir,
+    port: 0,
+    host: '127.0.0.1',
+    homeDir: fx.homeDir,
+    brainRoots: fx.brainRoots,
+    dbPaths: fx.dbPaths,
+    agyBin: fx.mockAgyPath,
+    enableBonjour: false,
+    enableWatch: false,
+    allowLocalWebhookForTest: true,
+  });
+  t.after(() => srv.stop());
+
+  const cfg = JSON.parse(fs.readFileSync(path.join(fx.stateDir, 'config.json'), 'utf8'));
+  const headers = {
+    Authorization: `Bearer ${cfg.bearerToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  const badPolicyResp = await fetch(`http://127.0.0.1:${srv.port}/api/bridge/settings`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ permissionPolicy: 'bogus_policy' }),
+  });
+  assert.equal(badPolicyResp.status, 400);
+
+  const badUrlResp = await fetch(`http://127.0.0.1:${srv.port}/api/bridge/settings`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ alertWebhookUrl: 'http://example.com/insecure' }),
+  });
+  assert.equal(badUrlResp.status, 400);
+
+  const okSetResp = await fetch(`http://127.0.0.1:${srv.port}/api/bridge/settings`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      permissionPolicy: 'manual',
+      alertEscalationEnabled: true,
+      alertEscalationDelaySec: 12,
+      alertUseWeChat: false,
+      alertWebhookUrl: hookUrl,
+    }),
+  });
+  assert.equal(okSetResp.status, 200);
+  const okSetData = await okSetResp.json();
+  assert.equal(okSetData.settings.permissionPolicy, 'manual');
+  assert.equal(okSetData.settings.alertEscalationDelaySec, 12);
+  assert.equal(okSetData.settings.alertUseWeChat, false);
+  assert.equal(okSetData.settings.alertWebhookUrl, hookUrl);
+
+  const testAlertResp = await fetch(`http://127.0.0.1:${srv.port}/api/bridge/settings/test-alert`, {
+    method: 'POST',
+    headers,
+  });
+  assert.equal(testAlertResp.status, 200);
+  const testAlertData = await testAlertResp.json();
+  assert.equal(testAlertData.ok, true);
+  assert.deepEqual(testAlertData.deliveredChannels, ['webhook']);
+  assert.equal(receivedAlerts.length, 1);
+  assert.equal(receivedAlerts[0].event, 'test_alert');
+
+  // Verify delayed schedule + cancellation behavior with isolated homeDir (no real WeChat binary)
+  const isolatedHome = path.join(fx.root, 'isolated-home');
+  fs.mkdirSync(isolatedHome, { recursive: true });
+  const escalation = createAlertEscalationManager({
+    getSettings: () => ({
+      alertEscalationEnabled: true,
+      alertEscalationDelaySec: 1,
+      alertUseWeChat: false,
+      alertWebhookUrl: hookUrl,
+    }),
+    getActiveClientCount: () => 0,
+    getSessionTitle: (sid) => `Session-${sid}`,
+    homeDir: isolatedHome,
+    allowLocalWebhookForTest: true,
+  });
+  t.after(() => escalation.stop());
+
+  escalation.schedule({
+    sessionId: 'sess-cancelled',
+    kind: 'permission',
+    eventId: 'perm-1',
+    detail: 'write_to_file blocked.txt',
+  });
+  escalation.cancelForSession('sess-cancelled', ['permission']);
+
+  escalation.schedule({
+    sessionId: 'sess-fired',
+    kind: 'permission',
+    eventId: 'perm-2',
+    detail: 'run_command npm test',
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 1300));
+  const firedOnly = receivedAlerts.slice(1);
+  assert.equal(firedOnly.length, 1);
+  assert.equal(firedOnly[0].sessionId, 'sess-fired');
+  assert.equal(firedOnly[0].event, 'permission');
+  assert.ok(firedOnly[0].body.includes('run_command npm test'));
+});
+
+test('session/new spawns ACP worker inside target workspace cwd and selectPrimaryWorkspacePath ignores homeDir fallback', async (t) => {
+  assert.equal(
+    selectPrimaryWorkspacePath(
+      ['/home/tester', '/home/tester/Example Project'],
+      { homeDir: '/home/tester' },
+    ),
+    '/home/tester/Example Project',
+  );
+  assert.equal(
+    selectPrimaryWorkspacePath(['/', '/home/tester'], { homeDir: '/home/tester' }),
+    '/home/tester',
+  );
+
+  const fx = makeTempFixture();
+  t.after(() => fs.rmSync(fx.root, { recursive: true, force: true }));
+
+  const wsWriting = path.join(fx.homeDir, 'Library', 'Mobile Documents', 'com~apple~CloudDocs', 'Example Project');
+  fs.mkdirSync(wsWriting, { recursive: true });
+  const cwdLog = path.join(fx.root, 'session-new-cwd.json');
+  const cwdMockAgy = path.join(fx.root, 'cwd-mock-agy.mjs');
+  fs.writeFileSync(
+    cwdMockAgy,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    fs.writeFileSync(${JSON.stringify(cwdLog)}, JSON.stringify({
+      processCwd: process.cwd(),
+      paramCwd: msg.params?.cwd || '',
+    }));
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: 'cccccccc-1111-4222-8333-444444444444', cwd: msg.params?.cwd || process.cwd() },
+    }) + '\\n');
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const srv = await startBridgeServer({
+    stateDir: fx.stateDir,
+    port: 0,
+    host: '127.0.0.1',
+    homeDir: fx.homeDir,
+    brainRoots: fx.brainRoots,
+    dbPaths: fx.dbPaths,
+    agyBin: cwdMockAgy,
+    enableBonjour: false,
+    enableWatch: false,
+  });
+  t.after(() => srv.stop());
+
+  const cfg = JSON.parse(fs.readFileSync(path.join(fx.stateDir, 'config.json'), 'utf8'));
+  const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/acp/ws?token=${cfg.bearerToken}`);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', reject, { once: true });
+  });
+  t.after(() => ws.close());
+
+  const pending = [];
+  const queue = [];
+  ws.addEventListener('message', (ev) => {
+    const m = JSON.parse(ev.data);
+    if (pending.length > 0) pending.shift()(m);
+    else queue.push(m);
+  });
+  const next = () => new Promise((resolve, reject) => {
+    if (queue.length > 0) return resolve(queue.shift());
+    const tm = setTimeout(() => reject(new Error('WS timeout')), 4000);
+    pending.push((m) => { clearTimeout(tm); resolve(m); });
+  });
+
+  ws.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  assert.equal((await next()).id, 1);
+
+  ws.send(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'session/new',
+    params: { cwd: wsWriting, mcpServers: [] },
+  }));
+  const created = await next();
+  assert.equal(created.id, 2);
+  assert.equal(created.result?.sessionId, 'cccccccc-1111-4222-8333-444444444444');
+
+  const recorded = JSON.parse(fs.readFileSync(cwdLog, 'utf8'));
+  assert.equal(fs.realpathSync(recorded.processCwd), fs.realpathSync(wsWriting));
+  assert.equal(recorded.paramCwd, wsWriting);
+});
+
+test('Desktop sessions with active background tasks (not_fully_idle or running steps) report running even after interim reply, while canceled status=6 stays done', () => {
+  const fx = makeTempFixture();
+  try {
+    const brainDir = path.join(fx.brainRoots[0].dir, fx.convDesktopId);
+    const logsPath = path.join(brainDir, '.system_generated', 'logs', 'transcript.jsonl');
+    const convDir = path.join(path.dirname(fx.brainRoots[0].dir), 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+    const convDbPath = path.join(convDir, `${fx.convDesktopId}.db`);
+
+    const nowMs = Date.now();
+    const steps = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>\nLaunch background render\n</USER_REQUEST>',
+        created_at: new Date(nowMs - 60_000).toISOString(),
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        content: '',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'node render.mjs' } }],
+        created_at: new Date(nowMs - 55_000).toISOString(),
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: 'Tool is running as a background task',
+        created_at: new Date(nowMs - 50_000).toISOString(),
+      },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        content: '正在制作中，已启动后台渲染任务。',
+        tool_calls: [],
+        created_at: new Date(nowMs - 40_000).toISOString(),
+      },
+    ];
+    fs.writeFileSync(logsPath, steps.map((s) => JSON.stringify(s)).join('\n') + '\n');
+
+    // Case 1: conversations/<id>.db has earlier background step (idx=2, status=2 RUNNING) even though latest step (idx=3) is DONE
+    const db = new DatabaseSync(convDbPath);
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)');
+    db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(2, 132, 2, null);
+    db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(3, 15, 3, null);
+    db.close();
+
+    const bgStepRes = parseTranscriptConversation(logsPath, {
+      conversationId: fx.convDesktopId,
+      surface: 'desktop',
+      dbMeta: { dbStatus: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: true, killed: false, lastModifiedMs: nowMs - 40_000 },
+      nowMs,
+      includeMessages: true,
+    });
+    assert.equal(bgStepRes.status, 'running');
+    assert.equal(bgStepRes.activeTool, 'background_tasks');
+    assert.equal(bgStepRes.inFlight, false);
+
+    // Case 2: No active rows in .db, but summary DB still flags notFullyIdle=true recently -> running (background_tasks)
+    fs.unlinkSync(convDbPath);
+    const notIdleRes = parseTranscriptConversation(logsPath, {
+      conversationId: fx.convDesktopId,
+      surface: 'desktop',
+      dbMeta: { dbStatus: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: true, killed: false, lastModifiedMs: nowMs - 40_000 },
+      nowMs,
+      includeMessages: true,
+    });
+    assert.equal(notIdleRes.status, 'running');
+    assert.equal(notIdleRes.activeTool, 'background_tasks');
+    assert.equal(notIdleRes.inFlight, false);
+
+    // Case 3: Historical canceled background step (status=6) with notFullyIdle=false -> honest 'done'
+    const dbCanceled = new DatabaseSync(convDbPath);
+    dbCanceled.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)');
+    dbCanceled.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(1, 132, 6, null);
+    dbCanceled.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(3, 15, 3, null);
+    dbCanceled.close();
+
+    const doneRes = parseTranscriptConversation(logsPath, {
+      conversationId: fx.convDesktopId,
+      surface: 'desktop',
+      dbMeta: { dbStatus: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: false, killed: false, lastModifiedMs: nowMs - 40_000 },
+      nowMs,
+      includeMessages: true,
+    });
+    assert.equal(doneRes.status, 'done');
+    assert.equal(doneRes.activeTool, '');
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
   }
 });
