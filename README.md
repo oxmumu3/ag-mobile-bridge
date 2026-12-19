@@ -44,12 +44,13 @@ node ./bin/ag-mobile-bridge.mjs pair
 
 ---
 
-## 0.8.1 使用说明
+## 0.8.2 使用说明
 
 维护者为牛村木木山（`oxmumu3`）。
 
 - **双引擎实时同步（默认 `desktop_rpc`）**：当本机运行 Antigravity Desktop（`hub_*.json` / `ls_*.json`，严格排除 `cli_*.json` 与 `subclientType: "cli"`）时，默认通过回环地址 `127.0.0.1` ConnectRPC 直连实时同步会话，无需重开桌面端；桌面端未运行或发生瞬态故障时自动熔断并无感回落标准 `agy acp` 兼容模式，也可随时通过 `set-engine` 或客户端设置页一键切回 `acp`。
 - **即时回执与幂等去重**：`session/prompt` 在被引擎受理后立即下发 `ag/prompt_accepted`，并在 `GET /api/sessions/:id` 暴露 `inFlightClientMessageId` 与 `acceptedClientMessageIds`，彻底消除弱网断流导致的「发送结果待核对」误报堆积。
+- **双端置顶与归档实时同步（`annotations/*.pbtxt` + `UpdateConversation`）**：只读解析 `~/.gemini/antigravity/annotations/*.pbtxt` 中的 `pinned`、`archived` 与自定义 `title`，确保置顶活跃会话不会被 `limit` 裁掉且已归档会话不挤占工作区计数；新增 `POST /api/sessions/:id/annotations` 直调桌面端官方 `product.v1.ConversationService/UpdateConversation`（桌面端未运行时返回 `503`，绝不私写磁盘文件）。
 - **工作区与 Git 接口**：新增受家目录白名单与敏感文件拦截保护的 `GET /api/sessions/:id/files/search`、`GET /api/sessions/:id/files/tree`、`GET /api/sessions/:id/slash-commands`、`POST /api/sessions/:id/git/commit` 与 `POST /api/sessions/:id/git/push`（严禁 `--force`，拒绝分离 HEAD）。
 - **子任务聚合与上下文遥测**：从只读 SQLite `parent_conversation_id` 聚合 `subagents[]` 状态，并在桌面 RPC 轮询与 ACP 流中同步 `turnUsage` 与 `ask_question` 交互请求。
 - 默认逐次确认工具权限，保留已有明确配置。切换较严格的权限策略后，请等当前后台任务结束再继续。
@@ -97,7 +98,7 @@ npm test
 
 ## Acknowledgments & Design Inspiration
 
-The architecture and interaction design of `ag-mobile-bridge` v0.8.1 benefited from clean-room design inspiration drawn from the following MIT-licensed open-source projects (zero source code copied; implemented independently in this repository):
+The architecture and interaction design of `ag-mobile-bridge` v0.8.2 benefited from clean-room design inspiration drawn from the following MIT-licensed open-source projects (zero source code copied; implemented independently in this repository):
 
 - **Multigravity** (`GHSaiMo/antigravity-mobile`, MIT License) — live Desktop ConnectRPC discovery concepts and real-time sync patterns.
 - **Porta** (`L1M80/porta`, MIT License) — disk-only conversation warm-loading and ConnectRPC interaction modeling concepts.

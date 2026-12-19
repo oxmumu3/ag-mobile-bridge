@@ -9,7 +9,7 @@ import test from 'node:test';
 import { buildStartCascadePayload, createDesktopRpcEngine, discoverDesktopInstances } from '../lib/desktop-rpc-engine.mjs';
 import { collectWorkspaceGitDiff } from '../lib/git-diff.mjs';
 import { BRIDGE_VERSION, startBridgeServer } from '../lib/server.mjs';
-import { getSessionDetail } from '../lib/sessions.mjs';
+import { collectOverview, getSessionDetail, parseAnnotationPbtxt } from '../lib/sessions.mjs';
 import { readConversationDbMetadata, resolveFolderForDesktopProjectId } from '../lib/workspaces.mjs';
 
 function makeTmpDir(prefix = 'ag-v080-') {
@@ -854,6 +854,196 @@ fs.writeFileSync(${JSON.stringify(outLog)}, JSON.stringify(process.argv.slice(2)
     if (prevBin === undefined) delete process.env.AG_MOBILE_WECHAT_BIN;
     else process.env.AG_MOBILE_WECHAT_BIN = prevBin;
     await srv.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v0.8.2: parseAnnotationPbtxt, collectOverview pinned retention & archived isolation, and POST /api/sessions/:id/annotations', async () => {
+  const root = makeTmpDir('ag-v082-ann-');
+  const homeDir = path.join(root, 'home');
+  const brainDir = path.join(homeDir, '.gemini', 'antigravity', 'brain');
+  const annotationsDir = path.join(homeDir, '.gemini', 'antigravity', 'annotations');
+  const daemonDir = path.join(homeDir, '.gemini', 'antigravity', 'daemon');
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(brainDir, { recursive: true });
+  fs.mkdirSync(annotationsDir, { recursive: true });
+  fs.mkdirSync(daemonDir, { recursive: true });
+
+  // 1. Single-line space-separated pbtxt parsing including UTF-8 octal title
+  const parsedAnn = parseAnnotationPbtxt(
+    'title:"\\347\\275\\256\\351\\241\\266 \\"Test\\"" archived:true archival_status_timestamp:{seconds:1797690000} pinned:true plan_execute:true',
+  );
+  assert.equal(parsedAnn.isPinned, true);
+  assert.equal(parsedAnn.isArchived, true);
+  assert.equal(parsedAnn.title, '置顶 "Test"');
+
+  const unpinnedAnn = parseAnnotationPbtxt('title:"Normal" pinned:false archived:false');
+  assert.equal(unpinnedAnn.isPinned, false);
+  assert.equal(unpinnedAnn.isArchived, false);
+  assert.equal(unpinnedAnn.title, 'Normal');
+
+  // 2. Partitioning: pinned old session kept even when limit=1; archived excluded from active totalCount & workspace counts
+  const wsPath = path.join(homeDir, 'Repos', 'demo');
+  fs.mkdirSync(wsPath, { recursive: true });
+  const dbPath = path.join(homeDir, '.gemini', 'antigravity', 'conv-v082.db');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT "",
+    workspace_uris TEXT NOT NULL DEFAULT "[]",
+    status TEXT NOT NULL DEFAULT "",
+    source TEXT NOT NULL DEFAULT "",
+    parent_conversation_id TEXT NOT NULL DEFAULT "",
+    nesting_depth INTEGER NOT NULL DEFAULT 0,
+    not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+    killed NUMERIC NOT NULL DEFAULT 0,
+    last_modified_time DATETIME NOT NULL DEFAULT ""
+  )`);
+  const ins = db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const wsJson = JSON.stringify([`file://${wsPath}`]);
+  const nowIso = new Date().toISOString();
+  ins.run('s-old-pin', 'Old Pinned DB', wsJson, 'CASCADE_RUN_STATUS_RUNNING', 'desktop', '', 0, 0, 0, nowIso);
+  ins.run('s-new-1', 'Newest Normal', wsJson, 'CASCADE_RUN_STATUS_RUNNING', 'desktop', '', 0, 0, 0, nowIso);
+  ins.run('s-new-2', 'Older Normal', wsJson, 'CASCADE_RUN_STATUS_IDLE', 'desktop', '', 0, 0, 0, '2026-12-18T00:00:00Z');
+  ins.run('s-arch', 'Archived One', wsJson, 'CASCADE_RUN_STATUS_RUNNING', 'desktop', '', 0, 0, 0, nowIso);
+  db.close();
+
+  const makeChat = (id, mtimeMs) => {
+    writeTranscript(brainDir, id, [
+      { step_index: 0, type: 'USER_INPUT', content: `msg-${id}`, created_at: new Date(mtimeMs).toISOString() },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: `reply-${id}`, created_at: new Date(mtimeMs + 1000).toISOString() },
+    ]);
+    const p = path.join(brainDir, id, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.utimesSync(p, new Date(mtimeMs), new Date(mtimeMs));
+  };
+  makeChat('s-old-pin', Date.parse('2026-12-01T00:00:00Z'));
+  makeChat('s-new-2', Date.parse('2026-12-18T00:00:00Z'));
+  makeChat('s-new-1', Date.parse('2026-12-19T00:00:00Z'));
+  makeChat('s-arch', Date.parse('2026-12-19T01:00:00Z'));
+
+  fs.writeFileSync(path.join(annotationsDir, 's-old-pin.pbtxt'), 'title:"Custom Pin" pinned:true');
+  fs.writeFileSync(path.join(annotationsDir, 's-arch.pbtxt'), 'archived:true pinned:true');
+
+  const ov = collectOverview({
+    homeDir,
+    brainRoots: [{ surface: 'desktop', dir: brainDir }],
+    dbPaths: [dbPath],
+    annotationsDir,
+    limit: 1,
+  });
+  assert.equal(ov.totalCount, 3); // s-old-pin, s-new-1, s-new-2 (s-arch excluded)
+  assert.ok(ov.sessions.some((s) => s.id === 's-old-pin' && s.isPinned && !s.isArchived && s.title === 'Custom Pin'));
+  assert.ok(ov.sessions.some((s) => s.id === 's-new-1' && !s.isPinned && !s.isArchived));
+  assert.ok(ov.sessions.some((s) => s.id === 's-arch' && s.isArchived));
+  assert.ok(!ov.sessions.some((s) => s.id === 's-new-2'));
+  assert.equal(ov.sessions[0].id, 's-old-pin');
+  assert.equal(ov.sessions[ov.sessions.length - 1].id, 's-arch');
+  const demoWs = ov.workspaces.find((w) => w.name === 'demo');
+  assert.equal(demoWs?.sessionCount, 2); // only s-old-pin & s-new-1 (archived excluded)
+
+  const detail = getSessionDetail('s-old-pin', {
+    homeDir,
+    brainRoots: [{ surface: 'desktop', dir: brainDir }],
+    dbPaths: [dbPath],
+    annotationsDir,
+  });
+  assert.equal(detail.isPinned, true);
+  assert.equal(detail.isArchived, false);
+  assert.equal(detail.title, 'Custom Pin');
+
+  // 3. POST /api/sessions/:id/annotations returns 503 when Desktop offline, then succeeds with UpdateConversation + x-antigravity-csrf-token
+  const agyBin = makeMockAgySlowBinary(root);
+  const srvOffline = await startBridgeServer({
+    stateDir,
+    port: 0,
+    homeDir,
+    brainRoots: [{ surface: 'desktop', dir: brainDir }],
+    dbPaths: [dbPath],
+    agyBin,
+    enableBonjour: false,
+    enableWatch: false,
+  });
+  try {
+    const base = `http://127.0.0.1:${srvOffline.port}`;
+    const headers = { Authorization: `Bearer ${srvOffline.config.bearerToken}`, 'Content-Type': 'application/json' };
+
+    const bad = await fetch(`${base}/api/sessions/s-new-1/annotations`, {
+      method: 'POST', headers, body: JSON.stringify({}),
+    });
+    assert.equal(bad.status, 400);
+
+    const offline = await fetch(`${base}/api/sessions/s-new-1/annotations`, {
+      method: 'POST', headers, body: JSON.stringify({ pinned: true }),
+    });
+    assert.equal(offline.status, 503);
+  } finally {
+    await srvOffline.stop();
+  }
+
+  let captured = null;
+  const rpcServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/product.v1.ConversationService/UpdateConversation') {
+        captured = {
+          url: req.url,
+          csrf: req.headers['x-antigravity-csrf-token'],
+          codeiumCsrf: req.headers['x-codeium-csrf-token'],
+          body,
+        };
+        res.end(JSON.stringify({
+          conversation: {
+            id: body.conversationId,
+            annotations: { pinned: Boolean(body.annotations.pinned), archived: Boolean(body.annotations.archived) },
+          },
+        }));
+        return;
+      }
+      res.end(JSON.stringify({ workspaceInfos: [] }));
+    });
+  });
+  await new Promise((r) => rpcServer.listen(0, '127.0.0.1', r));
+  const rpcPort = rpcServer.address().port;
+  fs.writeFileSync(path.join(daemonDir, `hub_${rpcPort}.json`), JSON.stringify({
+    pid: process.pid, httpPort: rpcPort, httpsPort: 0, lsVersion: '2.42.0', subclientType: 'hub', csrfToken: 'ann-csrf-123',
+  }));
+
+  const srvOnline = await startBridgeServer({
+    stateDir,
+    port: 0,
+    homeDir,
+    brainRoots: [{ surface: 'desktop', dir: brainDir }],
+    dbPaths: [dbPath],
+    agyBin,
+    enableBonjour: false,
+    enableWatch: false,
+  });
+  try {
+    const base = `http://127.0.0.1:${srvOnline.port}`;
+    const headers = { Authorization: `Bearer ${srvOnline.config.bearerToken}`, 'Content-Type': 'application/json' };
+    const okRes = await fetch(`${base}/api/sessions/s-new-1/annotations`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ pinned: true, archived: true }),
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = await okRes.json();
+    assert.equal(okBody.ok, true);
+    assert.equal(okBody.isPinned, true);
+    assert.equal(okBody.isArchived, true);
+    assert.equal(captured?.url, '/product.v1.ConversationService/UpdateConversation');
+    assert.equal(captured?.csrf, 'ann-csrf-123');
+    assert.equal(captured?.codeiumCsrf, 'ann-csrf-123');
+    assert.deepEqual(captured?.body, {
+      conversationId: 's-new-1',
+      annotations: { pinned: true, archived: true },
+    });
+  } finally {
+    await srvOnline.stop();
+    await new Promise((r) => rpcServer.close(r));
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
