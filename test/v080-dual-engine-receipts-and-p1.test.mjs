@@ -6,9 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { createDesktopRpcEngine, discoverDesktopInstances } from '../lib/desktop-rpc-engine.mjs';
+import { buildStartCascadePayload, createDesktopRpcEngine, discoverDesktopInstances } from '../lib/desktop-rpc-engine.mjs';
+import { collectWorkspaceGitDiff } from '../lib/git-diff.mjs';
 import { BRIDGE_VERSION, startBridgeServer } from '../lib/server.mjs';
 import { getSessionDetail } from '../lib/sessions.mjs';
+import { readConversationDbMetadata, resolveFolderForDesktopProjectId } from '../lib/workspaces.mjs';
 
 function makeTmpDir(prefix = 'ag-v080-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -629,6 +631,228 @@ test('P1: Git commit/push confinement, workspace file search/tree security, slas
     assert.ok(detail.subagents.some((k) => k.id === childId && k.status === 'running'));
     assert.equal(detail.activeSubagentCount, 1);
   } finally {
+    await srv.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v0.8.1: Dynamic StartCascade projectEnvConfig binding, HTTP 400 fallback, and project_id DB fallback', async () => {
+  const root = makeTmpDir('ag-v081-proj-');
+  const homeDir = path.join(root, 'home');
+  const projectsDir = path.join(homeDir, '.gemini', 'config', 'projects');
+  const daemonDir = path.join(homeDir, '.gemini', 'antigravity', 'daemon');
+  const wsA = path.join(homeDir, 'Repos', 'alpha');
+  const wsUnregistered = path.join(homeDir, 'Repos', 'unregistered');
+  fs.mkdirSync(projectsDir, { recursive: true });
+  fs.mkdirSync(daemonDir, { recursive: true });
+  fs.mkdirSync(wsA, { recursive: true });
+  fs.mkdirSync(wsUnregistered, { recursive: true });
+
+  const realWsA = fs.realpathSync(wsA);
+  fs.writeFileSync(path.join(projectsDir, 'proj-alpha.json'), JSON.stringify({
+    id: 'proj-alpha',
+    name: 'Alpha',
+    isWorkspaceOnly: true,
+    projectResources: { resources: [{ folderUri: `file://${realWsA}` }] },
+  }));
+
+  // 1. Dynamic payload builder matches Alpha and leaves unregistered workspace on workspaceUris
+  const matched = buildStartCascadePayload({ cwd: wsA, homeDir });
+  assert.equal(matched.projectId, 'proj-alpha');
+  assert.deepEqual(matched.primary.projectEnvConfig, {
+    projectId: 'proj-alpha',
+    defaultProjectEnvironment: {},
+  });
+  assert.deepEqual(matched.primary.workspaceUris, []);
+  assert.equal(matched.primary.workspaceFolderAbsoluteUri, undefined);
+  assert.ok(matched.fallback?.workspaceUris?.length === 1);
+
+  const unmatched = buildStartCascadePayload({ cwd: wsUnregistered, homeDir });
+  assert.equal(unmatched.projectId, '');
+  assert.equal(unmatched.primary.projectEnvConfig, undefined);
+  assert.ok(unmatched.primary.workspaceUris?.length === 1);
+  assert.equal(unmatched.fallback, null);
+
+  // 2. HTTP 400 fallback inside session/new retries with workspaceUris
+  const startCalls = [];
+  let rejectProjectEnvOnce = true;
+  const rpcServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      const method = (req.url || '').split('/').pop();
+      res.setHeader('Content-Type', 'application/json');
+      if (method === 'GetWorkspaceInfos') {
+        res.end(JSON.stringify({ workspaceInfos: [] }));
+        return;
+      }
+      if (method === 'GetAvailableModels') {
+        res.end(JSON.stringify({ defaultAgentModelId: 'm1', models: { m1: { displayName: 'M1', model: 'MODEL_M1' } } }));
+        return;
+      }
+      if (method === 'StartCascade') {
+        startCalls.push(body);
+        if (rejectProjectEnvOnce && body.projectEnvConfig) {
+          rejectProjectEnvOnce = false;
+          res.statusCode = 400;
+          res.end(JSON.stringify({ message: 'projectEnvConfig unsupported' }));
+          return;
+        }
+        res.end(JSON.stringify({ cascadeId: 'desk-proj-1' }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+  });
+
+  await new Promise((r) => rpcServer.listen(0, '127.0.0.1', r));
+  const rpcPort = rpcServer.address().port;
+  fs.writeFileSync(path.join(daemonDir, `hub_${rpcPort}.json`), JSON.stringify({
+    pid: process.pid, httpPort: rpcPort, httpsPort: 0, lsVersion: '2.42.0', subclientType: 'hub', csrfToken: 'tok',
+  }));
+
+  const engine = createDesktopRpcEngine({
+    homeDir,
+    daemonDir,
+    getEngineMode: () => 'desktop_rpc',
+    isPidAlive: () => true,
+  });
+
+  const sentFrames = [];
+  const listeners = new Map();
+  const mockPeer = {
+    closed: false,
+    sendText: (t) => { try { sentFrames.push(JSON.parse(t)); } catch {} },
+    on: (ev, fn) => listeners.set(ev, fn),
+  };
+
+  try {
+    const detach = engine.attachPeer(mockPeer, {});
+    const send = (obj) => listeners.get('text')(JSON.stringify(obj));
+    send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: wsA } });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(sentFrames.find((f) => f.id === 1)?.result?.sessionId, 'desk-proj-1');
+    assert.equal(startCalls.length, 2);
+    assert.equal(startCalls[0].projectEnvConfig?.projectId, 'proj-alpha');
+    assert.deepEqual(startCalls[0].workspaceUris, []);
+    assert.equal(startCalls[1].projectEnvConfig, undefined);
+    assert.ok(startCalls[1].workspaceUris?.length === 1);
+    detach();
+    await engine.shutdown();
+
+    // 3. project_id -> folder resolution & readConversationDbMetadata fallback
+    assert.equal(resolveFolderForDesktopProjectId('proj-alpha', { homeDir }), realWsA);
+    assert.equal(resolveFolderForDesktopProjectId('default-cli-project', { homeDir }), '');
+
+    const dbPath = path.join(homeDir, 'conv-proj.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT "",
+      workspace_uris TEXT NOT NULL DEFAULT "[]",
+      project_id TEXT NOT NULL DEFAULT "",
+      status TEXT NOT NULL DEFAULT "",
+      source TEXT NOT NULL DEFAULT "",
+      parent_conversation_id TEXT NOT NULL DEFAULT "",
+      nesting_depth INTEGER NOT NULL DEFAULT 0,
+      not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+      killed NUMERIC NOT NULL DEFAULT 0,
+      last_modified_time DATETIME NOT NULL DEFAULT ""
+    )`);
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run('c-proj', 'Alpha Chat', '[]', 'proj-alpha', 'CASCADE_RUN_STATUS_IDLE', 'desktop', '', 0, 0, 0, new Date().toISOString());
+    db.close();
+
+    const meta = readConversationDbMetadata([dbPath], { homeDir });
+    assert.equal(meta.get('c-proj')?.workspacePath, realWsA);
+    assert.equal(meta.get('c-proj')?.projectId, 'proj-alpha');
+  } finally {
+    await new Promise((r) => rpcServer.close(r));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v0.8.1: git-diff reports totalFilesChanged/filesTruncated and share-wechat forwards custom messageText', async () => {
+  const root = makeTmpDir('ag-v081-diff-share-');
+  const homeDir = path.join(root, 'home');
+  const brainDir = path.join(homeDir, '.gemini', 'antigravity', 'brain');
+  const wsDir = path.join(homeDir, 'repo');
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(brainDir, { recursive: true });
+  fs.mkdirSync(wsDir, { recursive: true });
+
+  execFileSync('git', ['init', '-b', 'main'], { cwd: wsDir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: wsDir });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: wsDir });
+  fs.writeFileSync(path.join(wsDir, 'a.txt'), '1\n');
+  fs.writeFileSync(path.join(wsDir, 'b.txt'), '1\n');
+  fs.writeFileSync(path.join(wsDir, 'c.txt'), '1\n');
+  execFileSync('git', ['add', '.'], { cwd: wsDir });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: wsDir });
+  fs.writeFileSync(path.join(wsDir, 'a.txt'), '2\n');
+  fs.writeFileSync(path.join(wsDir, 'b.txt'), '2\n');
+  fs.writeFileSync(path.join(wsDir, 'c.txt'), '2\n');
+
+  const diff = await collectWorkspaceGitDiff(wsDir, { homeDir, maxFiles: 2 });
+  assert.equal(diff.summary.filesChanged, 2);
+  assert.equal(diff.summary.totalFilesChanged, 3);
+  assert.equal(diff.summary.filesTruncated, true);
+
+  // Mock dsh-wechat to record exact sent text
+  const outLog = path.join(root, 'wechat-sent.json');
+  const mockWechat = path.join(root, 'mock-dsh-wechat.mjs');
+  fs.writeFileSync(mockWechat, `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(outLog)}, JSON.stringify(process.argv.slice(2)));
+`, { mode: 0o755 });
+
+  const sid = 'sess-share-msg';
+  writeTranscript(brainDir, sid, [
+    { step_index: 0, type: 'USER_INPUT', content: 'hi', created_at: new Date().toISOString() },
+    { step_index: 1, type: 'PLANNER_RESPONSE', content: 'Session summary text', created_at: new Date().toISOString() },
+  ]);
+
+  const prevBin = process.env.AG_MOBILE_WECHAT_BIN;
+  process.env.AG_MOBILE_WECHAT_BIN = mockWechat;
+  const agyBin = makeMockAgySlowBinary(root);
+  const srv = await startBridgeServer({
+    stateDir,
+    port: 0,
+    homeDir,
+    brainRoots: [{ surface: 'desktop', dir: brainDir }],
+    dbPaths: [],
+    agyBin,
+    enableBonjour: false,
+    enableWatch: false,
+  });
+
+  try {
+    const base = `http://127.0.0.1:${srv.port}`;
+    const headers = { Authorization: `Bearer ${srv.config.bearerToken}`, 'Content-Type': 'application/json' };
+
+    const r1 = await fetch(`${base}/api/sessions/${sid}/share-wechat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ messageText: 'Exact single bubble' }),
+    });
+    assert.equal(r1.status, 200);
+    const sent1 = JSON.parse(fs.readFileSync(outLog, 'utf8'));
+    assert.equal(sent1[0], 'send');
+    assert.ok(sent1[1].includes('Exact single bubble'));
+    assert.ok(!sent1[1].includes('Session summary text'));
+
+    const r2 = await fetch(`${base}/api/sessions/${sid}/share-wechat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${srv.config.bearerToken}` },
+    });
+    assert.equal(r2.status, 200);
+    const sent2 = JSON.parse(fs.readFileSync(outLog, 'utf8'));
+    assert.equal(sent2[0], 'send');
+    assert.ok(sent2[1].includes('Session summary text'));
+  } finally {
+    if (prevBin === undefined) delete process.env.AG_MOBILE_WECHAT_BIN;
+    else process.env.AG_MOBILE_WECHAT_BIN = prevBin;
     await srv.stop();
     fs.rmSync(root, { recursive: true, force: true });
   }

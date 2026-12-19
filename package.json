@@ -1,6 +1,6 @@
 {
   "name": "ag-mobile-bridge",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "private": false,
   "description": "Local Mac unified daemon bridge for AG Mobile Bridge (Antigravity iOS client): read-only desktop transcript/SQLite aggregation, ACP WebSocket hub, Bonjour & LAN/Tunnel encrypted pairing",
   "type": "module",

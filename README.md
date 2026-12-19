@@ -44,7 +44,7 @@ node ./bin/ag-mobile-bridge.mjs pair
 
 ---
 
-## 0.8.0 使用说明
+## 0.8.1 使用说明
 
 维护者为牛村木木山（`oxmumu3`）。
 
@@ -97,7 +97,7 @@ npm test
 
 ## Acknowledgments & Design Inspiration
 
-The architecture and interaction design of `ag-mobile-bridge` v0.8.0 benefited from clean-room design inspiration drawn from the following MIT-licensed open-source projects (zero source code copied; implemented independently in this repository):
+The architecture and interaction design of `ag-mobile-bridge` v0.8.1 benefited from clean-room design inspiration drawn from the following MIT-licensed open-source projects (zero source code copied; implemented independently in this repository):
 
 - **Multigravity** (`GHSaiMo/antigravity-mobile`, MIT License) — live Desktop ConnectRPC discovery concepts and real-time sync patterns.
 - **Porta** (`L1M80/porta`, MIT License) — disk-only conversation warm-loading and ConnectRPC interaction modeling concepts.
