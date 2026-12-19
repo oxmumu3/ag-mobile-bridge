@@ -8,7 +8,7 @@ import {
   MAX_INLINE_ACP_MEDIA_BYTES,
   rewriteInboundAcpMessage,
 } from '../lib/acp-hub.mjs';
-import { startBridgeServer } from '../lib/server.mjs';
+import { BRIDGE_VERSION, startBridgeServer } from '../lib/server.mjs';
 
 function makeMockAgyV1527Binary(dir, receivedPromptsPath) {
   const scriptPath = path.join(dir, 'mock-agy-v1527.mjs');
@@ -319,7 +319,7 @@ test('startBridgeServer exposes v0.6.0 multimodal flags, hydrates m4a/pdf over W
 
   const healthRes = await fetch(`${base}/api/health`);
   const health = await healthRes.json();
-  assert.equal(health.version, '0.6.1');
+  assert.equal(health.version, BRIDGE_VERSION);
   assert.equal(health.agyVersion, '1.5.27');
   assert.equal(health.supportsAudioPrompt, true);
   assert.equal(health.supportsMultimodalResources, true);

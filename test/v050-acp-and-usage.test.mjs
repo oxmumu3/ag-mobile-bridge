@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createAcpSessionManager } from '../lib/acp-hub.mjs';
-import { startBridgeServer } from '../lib/server.mjs';
+import { BRIDGE_VERSION, startBridgeServer } from '../lib/server.mjs';
 import { createUsageCollector, parseAgyUsageOutput } from '../lib/usage.mjs';
 
 function makeMockAgyBinary(dir) {
@@ -350,7 +350,7 @@ test('startBridgeServer exposes v0.5.0 health fields and GET /api/usage', async 
   const healthRes = await fetch(`${base}/api/health`);
   assert.equal(healthRes.status, 200);
   const health = await healthRes.json();
-  assert.equal(health.version, '0.6.1');
+  assert.equal(health.version, BRIDGE_VERSION);
   assert.equal(health.supportsUsage, true);
   assert.equal(health.agyVersion, '1.5.25');
 });

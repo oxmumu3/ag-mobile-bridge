@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveAgyBinary } from '../lib/acp-hub.mjs';
+import { resolveAgyBinary, resolveDesktopDefaultModel } from '../lib/acp-hub.mjs';
 import {
   buildPairUri,
   DEFAULT_PORT,
@@ -17,14 +17,17 @@ import {
   loadOrCreateConfig,
   resolveStateDir,
   rotatePin,
+  updateBridgeSettings,
   writeJsonAtomic,
 } from '../lib/config.mjs';
 import { resolveDesktopLauncherApp } from '../lib/desktop-sync.mjs';
+import { discoverDesktopInstances } from '../lib/desktop-rpc-engine.mjs';
 import { showMacPinNotification } from '../lib/notify.mjs';
 import { resolveIsolatedProxy } from '../lib/proxy.mjs';
 import { generateQrMatrix, renderQrHalfBlocks } from '../lib/qr-terminal.mjs';
 import { deriveRendezvousTopic } from '../lib/rendezvous.mjs';
 import { startBridgeServer } from '../lib/server.mjs';
+import { checkAgyAuthStatus, readAgyVersion } from '../lib/usage.mjs';
 import { readConversationDbMetadata } from '../lib/workspaces.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -278,9 +281,13 @@ async function cmdDoctor() {
   const lanIp = detectPrimaryLanIPv4();
   const tsIp = detectTailscaleIPv4();
   const launcher = resolveDesktopLauncherApp({ overrideApp: config.desktopLauncherApp });
+  const agyVersion = agyExists ? await readAgyVersion(agyBin) : '';
+  const agyAuth = agyExists ? await checkAgyAuthStatus(agyBin, { force: true }) : { supported: false, authenticated: false };
+  const desktopDefaultModel = resolveDesktopDefaultModel();
+  const desktopInstances = discoverDesktopInstances();
 
   const report = {
-    ok: Boolean(agyExists),
+    ok: Boolean(agyExists && agyAuth.authenticated),
     platform: process.platform,
     daemonRunning: Boolean(health),
     launchAgentInstalled: process.platform === 'linux'
@@ -293,15 +300,61 @@ async function cmdDoctor() {
     funnelUrl,
     namedTunnelConfigured: Boolean(config.cloudflareTunnelToken && config.funnelUrlOverride),
     desktopLauncher: launcher.supported ? launcher.appName : null,
+    engineMode: config.engineMode || 'desktop_rpc',
+    desktopRpcInstances: desktopInstances.map((d) => ({ file: d.file, pid: d.pid, lsVersion: d.lsVersion, httpPort: d.httpPort, httpsPort: d.httpsPort })),
     rendezvousTopicPrefix: `${deriveRendezvousTopic(config.bearerToken).slice(0, 14)}...`,
     agyBin,
     agyExists,
+    agyVersion: agyVersion || null,
+    agyAuthOk: agyAuth.authenticated,
+    defaultModel: config.defaultModel || 'auto',
+    desktopDefaultModel: desktopDefaultModel?.rawName || null,
     proxyMode: proxy.mode,
     proxyUrl: proxy.proxyUrl,
     proxyRejected: proxy.rejectedProxy || null,
     sqliteReadonlyCount: dbMeta.size,
   };
   console.log(JSON.stringify(report, null, 2));
+}
+
+async function cmdSetModel(args, flags) {
+  const target = (flags.model || args[0] || '').trim();
+  const level = flags.effort || flags.level;
+  if (!target && level === undefined) {
+    const { config } = loadOrCreateConfig();
+    const desktopDefault = resolveDesktopDefaultModel();
+    console.log(JSON.stringify({
+      defaultModel: config.defaultModel || 'auto',
+      defaultThoughtLevel: config.defaultThoughtLevel || 'auto',
+      resolvedDesktopDefaultModel: desktopDefault?.rawName || null,
+    }, null, 2));
+    return;
+  }
+  const patch = {};
+  if (target) patch.defaultModel = target;
+  if (level !== undefined) patch.defaultThoughtLevel = String(level);
+  const updated = updateBridgeSettings(undefined, patch);
+  console.log(JSON.stringify({
+    ok: true,
+    defaultModel: updated.defaultModel || 'auto',
+    defaultThoughtLevel: updated.defaultThoughtLevel || 'auto',
+  }, null, 2));
+}
+
+async function cmdSetEngine(args, flags) {
+  const target = (flags.engine || args[0] || '').trim().toLowerCase();
+  if (!target) {
+    const { config } = loadOrCreateConfig();
+    const instances = discoverDesktopInstances();
+    console.log(JSON.stringify({
+      engineMode: config.engineMode || 'desktop_rpc',
+      desktopRpcAvailable: instances.length > 0,
+      instances: instances.map((d) => ({ file: d.file, pid: d.pid, lsVersion: d.lsVersion })),
+    }, null, 2));
+    return;
+  }
+  const updated = updateBridgeSettings(undefined, { engineMode: target });
+  console.log(JSON.stringify({ ok: true, engineMode: updated.engineMode }, null, 2));
 }
 
 async function cmdSetTunnel(flags) {
@@ -563,21 +616,23 @@ async function cmdPushWechat() {
 }
 
 async function main() {
-  const { cmd, flags } = parseArgs(process.argv.slice(2));
+  const { cmd, args, flags } = parseArgs(process.argv.slice(2));
   if (flags.help || flags.h || cmd === 'help') {
-    console.log('Usage: ag-mobile-bridge <serve|pair|pin|doctor|set-tunnel|push-wechat|install-agent|restart|reload|uninstall-agent>');
+    console.log('Usage: ag-mobile-bridge <serve|pair|pin|doctor|set-engine|set-model|set-tunnel|push-wechat|install-agent|restart|reload|uninstall-agent>');
     return;
   }
   if (cmd === 'serve') return cmdServe(flags);
   if (cmd === 'pair') return cmdPair(flags);
   if (cmd === 'pin') return cmdPin(flags);
   if (cmd === 'doctor' || cmd === 'status') return cmdDoctor();
+  if (cmd === 'set-engine') return cmdSetEngine(args, flags);
+  if (cmd === 'set-model') return cmdSetModel(args, flags);
   if (cmd === 'set-tunnel') return cmdSetTunnel(flags);
   if (cmd === 'push-wechat') return cmdPushWechat();
   if (cmd === 'install-agent' || cmd === 'restart' || cmd === 'reload') return cmdInstallAgent(flags);
   if (cmd === 'uninstall-agent') return cmdUninstallAgent();
 
-  console.log('Usage: ag-mobile-bridge <serve|pair|pin|doctor|set-tunnel|push-wechat|install-agent|restart|reload|uninstall-agent>');
+  console.log('Usage: ag-mobile-bridge <serve|pair|pin|doctor|set-engine|set-model|set-tunnel|push-wechat|install-agent|restart|reload|uninstall-agent>');
 }
 
 main().catch((err) => {
