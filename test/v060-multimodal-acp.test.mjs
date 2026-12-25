@@ -211,7 +211,7 @@ test('rewriteInboundAcpMessage hydrates audio/video/PDF only when enabled and re
   assert.equal(prompt[8].type, 'resource_link');
   // Image always hydrated
   assert.equal(prompt[9].type, 'image');
-  assert.equal(MAX_INLINE_ACP_MEDIA_BYTES, 15 * 1024 * 1024);
+  assert.equal(MAX_INLINE_ACP_MEDIA_BYTES, 64 * 1024 * 1024);
 });
 
 test('computePromptFingerprint distinguishes different audio and embedded resource payloads', () => {

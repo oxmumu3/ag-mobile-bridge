@@ -44,21 +44,17 @@ node ./bin/ag-mobile-bridge.mjs pair
 
 ---
 
-## 0.8.2 使用说明
+## 0.9.0 使用说明
 
 维护者为牛村木木山（`oxmumu3`）。
 
-- **双引擎实时同步（默认 `desktop_rpc`）**：当本机运行 Antigravity Desktop（`hub_*.json` / `ls_*.json`，严格排除 `cli_*.json` 与 `subclientType: "cli"`）时，默认通过回环地址 `127.0.0.1` ConnectRPC 直连实时同步会话，无需重开桌面端；桌面端未运行或发生瞬态故障时自动熔断并无感回落标准 `agy acp` 兼容模式，也可随时通过 `set-engine` 或客户端设置页一键切回 `acp`。
-- **即时回执与幂等去重**：`session/prompt` 在被引擎受理后立即下发 `ag/prompt_accepted`，并在 `GET /api/sessions/:id` 暴露 `inFlightClientMessageId` 与 `acceptedClientMessageIds`，彻底消除弱网断流导致的「发送结果待核对」误报堆积。
-- **双端置顶与归档实时同步（`annotations/*.pbtxt` + `UpdateConversation`）**：只读解析 `~/.gemini/antigravity/annotations/*.pbtxt` 中的 `pinned`、`archived` 与自定义 `title`，确保置顶活跃会话不会被 `limit` 裁掉且已归档会话不挤占工作区计数；新增 `POST /api/sessions/:id/annotations` 直调桌面端官方 `product.v1.ConversationService/UpdateConversation`（桌面端未运行时返回 `503`，绝不私写磁盘文件）。
-- **工作区与 Git 接口**：新增受家目录白名单与敏感文件拦截保护的 `GET /api/sessions/:id/files/search`、`GET /api/sessions/:id/files/tree`、`GET /api/sessions/:id/slash-commands`、`POST /api/sessions/:id/git/commit` 与 `POST /api/sessions/:id/git/push`（严禁 `--force`，拒绝分离 HEAD）。
-- **子任务聚合与上下文遥测**：从只读 SQLite `parent_conversation_id` 聚合 `subagents[]` 状态，并在桌面 RPC 轮询与 ACP 流中同步 `turnUsage` 与 `ask_question` 交互请求。
-- 默认逐次确认工具权限，保留已有明确配置。切换较严格的权限策略后，请等当前后台任务结束再继续。
+- 默认连接已打开的电脑端工作台实时同步（`desktop_rpc`），关闭桌面应用时自动回落兼容模式（`acp`）；手机端支持会话置顶、归档、重命名、未读标记与删除，以及不打断主任务的旁路快问（`/btw`）与多工作区附加目录（`additionalDirectories`）。
+- 支持手机端远程管理本机 CLI（`1.6.x`）已安装插件（`agy plugin`）、MCP 服务（`agy mcp`）、共享 CLI 服务（`agy server`）与历史会话存储瘦身（`agy conversations compact`），并内置可选的电脑防休眠待命开关（`caffeinate`）。
+- 默认逐次确认或只读自动放行工具权限，保留已有明确配置。切换较严格的权限策略后，请等当前后台任务结束再继续。
 - 桥端只读桌面会话库。检测到桌面记录回退时，请先查看桥接状态目录下的 `mobile-backups`。桥端不会把备份写回原库，也不会强退桌面应用。
-- 手机切换网络时，正在执行的任务可以留在 Mac 上，重连后查看结果。Mac 需要保持联网和运行。
-- 每个请求内联附件合计最多 15 MiB。超出预算或客户端能力不匹配时，保留本机文件引用。上传的文件保留在 Mac 的状态目录中，供历史记录引用。
-- 局域网直连与远程隧道可用性取决于网络和配置。远程模式可能使用第三方隧道与信标服务。请妥善保管配对码、二维码和配置文件。
-- 可选环境变量 `AG_MOBILE_PROXY_MODE=direct` 仅影响子进程，`AG_MOBILE_EXCLUDE_NODES` 为逗号分隔的跳过节点名。微信提醒需要另行安装兼容的命令行程序，可用 `AG_MOBILE_WECHAT_BIN` 指定路径，缺省时不影响配对和会话。
+- 手机切换网络（同局域网 Wi-Fi / 蜂窝 5G 远程隧道）时，正在执行的任务可以留在 Mac 上，重连后查看结果。Mac 需要保持联网和运行。
+- 单个请求上传与内联多模态预算上限为 64 MiB（按最新附件优先分配），支持图片、音视频、PDF 及 Office / OpenDocument 文档（`.xlsx`/`.docx`/`.pptx` 等保留本机路径供工作区工具按页/表读取），并支持无文字纯附件直发。
+- 局域网直连与远程隧道可用性取决于网络和配置。本机开启系统 HTTP 代理或隔离启动器时，桥端仅通过 TLS 实测为 `agy` 子进程选择可用本地回环代理，不修改系统网络设置。可选提醒通道（如 `dot-send`、微信 CLI 或自定义 Webhook）缺省时不影响配对和会话。
 
 ## 常用命令 / CLI Commands
 
@@ -95,14 +91,3 @@ npm test
 ## 开源协议 / License
 
 [MIT](./LICENSE) © 2026 TECHBOOKS LTD
-
-## Acknowledgments & Design Inspiration
-
-The architecture and interaction design of `ag-mobile-bridge` v0.8.2 benefited from clean-room design inspiration drawn from the following MIT-licensed open-source projects (zero source code copied; implemented independently in this repository):
-
-- **Multigravity** (`GHSaiMo/antigravity-mobile`, MIT License) — live Desktop ConnectRPC discovery concepts and real-time sync patterns.
-- **Porta** (`L1M80/porta`, MIT License) — disk-only conversation warm-loading and ConnectRPC interaction modeling concepts.
-- **Sozoro** (MIT License) — mobile companion ergonomics for workspace navigation and turn telemetry.
-- **Coucou** (MIT License) — lightweight context indicator and status summary presentation ideas.
-
-See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for directly vendored third-party libraries.

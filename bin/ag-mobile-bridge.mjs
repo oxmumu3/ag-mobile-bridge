@@ -158,21 +158,12 @@ async function cmdServe(flags) {
   const port = flags.port ? Number(flags.port) : undefined;
   const host = typeof flags.host === 'string' ? flags.host : '0.0.0.0';
 
-  let caffeinateChild = null;
-  if (process.platform === 'darwin' && !flags['allow-sleep'] && fs.existsSync('/usr/bin/caffeinate')) {
-    try {
-      caffeinateChild = spawn('/usr/bin/caffeinate', ['-i', '-s', '-w', String(process.pid)], {
-        stdio: 'ignore',
-      });
-      caffeinateChild.unref?.();
-    } catch {}
-  }
-
   const instance = await startBridgeServer({
     port,
     host,
     enableQuickTunnel: !flags['no-tunnel'],
     enableRendezvous: !flags['no-rendezvous'],
+    enablePowerGuard: !flags['allow-sleep'],
   });
   const urls = instance.hostUrls();
   console.log(`[ag-mobile-bridge] listening on ${host}:${instance.port}`);
@@ -180,11 +171,6 @@ async function cmdServe(flags) {
   if (urls.funnelUrl) console.log(`[ag-mobile-bridge] Remote HTTPS URL: ${urls.funnelUrl}`);
 
   const shutdown = async () => {
-    if (caffeinateChild && caffeinateChild.exitCode === null) {
-      try {
-        caffeinateChild.kill('SIGTERM');
-      } catch {}
-    }
     await instance.stop();
     process.exit(0);
   };
@@ -309,6 +295,8 @@ async function cmdDoctor() {
     agyAuthOk: agyAuth.authenticated,
     defaultModel: config.defaultModel || 'auto',
     desktopDefaultModel: desktopDefaultModel?.rawName || null,
+    keepMacAwake: config.keepMacAwake !== false,
+    showHeadlessSessions: Boolean(config.showHeadlessSessions),
     proxyMode: proxy.mode,
     proxyUrl: proxy.proxyUrl,
     proxyRejected: proxy.rejectedProxy || null,
